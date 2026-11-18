@@ -5,9 +5,7 @@
 
 //static const char *TAG = "APP";
 
-extern "C" void app_main() {
-    BrokerClient client;
-
+void ret_test(BrokerClient& client){
     if (client.connect()) {
         ESP_LOGI("APP", "WiFi OK, my IP=%s, server IP=%s",
                  client.currentIP().c_str(),
@@ -33,19 +31,37 @@ extern "C" void app_main() {
         } else {
             printf( "No response!\n");
         }
-        
-
-        /*int err = 5;
-        ESP_LOGE(TAG, "Ошибка: код %d", err);
-        ESP_LOGW(TAG, "Предупреждение");
-        ESP_LOGI(TAG, "Приложение запущено");
-        ESP_LOGD(TAG, "Отладочное значение: %d", 123);
-        ESP_LOGV(TAG, "Очень подробное сообщение");*/
-
-        //ESP_LOGI("APP", "Reply: %s", reply.c_str());
     } else {
         ESP_LOGE("APP", "WiFi connect failed");
     }
+}
+
+void sub_test(BrokerClient& client){
+    if (client.connect()) {
+        ESP_LOGI("APP", "WiFi OK, server IP=%s", client.serverIP().c_str());
+
+        // Подписываемся на все датчики устройства "meteo" (или "sub" для вообще всех событий)
+        client.subscribe("sub/meteo", [](const std::string& device,
+                                         const std::string& sensor,
+                                         const std::string& value) {
+            printf("[UPDATE] %s/%s = %s\n",
+                   device.c_str(), sensor.c_str(), value.c_str());
+        });
+    }
+
+    while (true) {
+        // Основной цикл свободен (например, для обновления дисплея)
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+extern "C" void app_main() {
+    vTaskDelay(pdMS_TO_TICKS(2000));
+
+    BrokerClient client;
+
+    //ret_test(client);
+    sub_test(client);
 
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(1000));

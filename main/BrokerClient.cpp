@@ -366,58 +366,7 @@ int BrokerClient::sendMsg(const std::string& msg,
     }
     return -1;
 }
-// ---------------------------------------------------------------------------
-// Маппинг reason-кодов в текст (аналог _status_to_str)
-// ---------------------------------------------------------------------------
-const char* BrokerClient::statusToStr(uint8_t reason) {
-    switch (reason) {
-        case WIFI_REASON_AUTH_EXPIRE:       return "AUTH EXPIRE";
-        case WIFI_REASON_AUTH_FAIL:         return "WRONG PASSWORD / AUTH FAIL";
-        case WIFI_REASON_NO_AP_FOUND:       return "NETWORK NOT FOUND";
-        case WIFI_REASON_ASSOC_FAIL:        return "ASSOC FAIL";
-        case WIFI_REASON_HANDSHAKE_TIMEOUT: return "HANDSHAKE TIMEOUT";
-        case WIFI_REASON_BEACON_TIMEOUT:    return "WIFI BEACON TIMEOUT";
-        case WIFI_REASON_CONNECTION_FAIL:   return "CONNECT FAIL";
-        default:                             return "UNKNOWN";
-    }
-}
 
-SensorVal BrokerClient::getSensorValue(const char* json,
-                                       const char* sensor,
-                                       const char* category) {
-    SensorVal result;
-    if (!json || !sensor || sensor[0] == '\0') {
-        return result;
-    }
-
-    cJSON* root = cJSON_Parse(json);
-    if (!root) {
-        return result;
-    }
-
-    // Если категория передана и не пустая — ищем вложенный объект, иначе берём корень
-    const cJSON* target_obj = root;
-    if (category && category[0] != '\0') {
-        target_obj = cJSON_GetObjectItemCaseSensitive(root, category);
-    }
-
-    if (cJSON_IsObject(target_obj)) {
-        const cJSON* arr = cJSON_GetObjectItemCaseSensitive(target_obj, sensor);
-        if (cJSON_IsArray(arr) && cJSON_GetArraySize(arr) >= 2) {
-            const cJSON* val = cJSON_GetArrayItem(arr, 0);
-            const cJSON* ts  = cJSON_GetArrayItem(arr, 1);
-
-            if (cJSON_IsString(val) && cJSON_IsNumber(ts)) {
-                result.value     = val->valuestring;
-                result.timestamp = static_cast<long long>(ts->valuedouble);
-                result.success   = true;
-            }
-        }
-    }
-
-    cJSON_Delete(root);
-    return result;
-}
 
 // ---------------------------------------------------------------------------
 // Подписка на обновления сервера (постоянное TCP-соединение)
@@ -654,7 +603,7 @@ void BrokerClient::subscribeTask(void* arg) {
 }
 
 // ---------------------------------------------------------------------------
-// Маппинг reason-кодов в текст
+// Маппинг reason-кодов в текст (аналог _status_to_str)
 // ---------------------------------------------------------------------------
 const char* BrokerClient::statusToStr(uint8_t reason) {
     switch (reason) {
@@ -682,6 +631,7 @@ SensorVal BrokerClient::getSensorValue(const char* json,
         return result;
     }
 
+    // Если категория передана и не пустая — ищем вложенный объект, иначе берём корень
     const cJSON* target_obj = root;
     if (category && category[0] != '\0') {
         target_obj = cJSON_GetObjectItemCaseSensitive(root, category);

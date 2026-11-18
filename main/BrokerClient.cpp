@@ -5,9 +5,11 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include <algorithm>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 
@@ -25,6 +27,7 @@ static const char* TAG = "BrokerClient";
 BrokerClient::BrokerClient() {}
 
 BrokerClient::~BrokerClient() {
+    unsubscribe();
     disconnect();
     cleanupWifi();
 }
@@ -393,6 +396,292 @@ SensorVal BrokerClient::getSensorValue(const char* json,
     }
 
     // Если категория передана и не пустая — ищем вложенный объект, иначе берём корень
+    const cJSON* target_obj = root;
+    if (category && category[0] != '\0') {
+        target_obj = cJSON_GetObjectItemCaseSensitive(root, category);
+    }
+
+    if (cJSON_IsObject(target_obj)) {
+        const cJSON* arr = cJSON_GetObjectItemCaseSensitive(target_obj, sensor);
+        if (cJSON_IsArray(arr) && cJSON_GetArraySize(arr) >= 2) {
+            const cJSON* val = cJSON_GetArrayItem(arr, 0);
+            const cJSON* ts  = cJSON_GetArrayItem(arr, 1);
+
+            if (cJSON_IsString(val) && cJSON_IsNumber(ts)) {
+                result.value     = val->valuestring;
+                result.timestamp = static_cast<long long>(ts->valuedouble);
+                result.success   = true;
+            }
+        }
+    }
+
+    cJSON_Delete(root);
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Подписка на обновления сервера (постоянное TCP-соединение)
+// ---------------------------------------------------------------------------
+bool BrokerClient::sendAll(int sock, const std::string& data) {
+    size_t total_sent = 0;
+    while (total_sent < data.size()) {
+        ssize_t sent = ::send(sock, data.data() + total_sent, data.size() - total_sent, 0);
+        if (sent <= 0) return false;
+        total_sent += sent;
+    }
+    return true;
+}
+
+void BrokerClient::enableKeepalive(int sock) {
+    int keepalive = 1;
+    int keepidle  = 15; // Начать проверку через 15 сек тишины
+    int keepintvl = 5;  // Интервал между пакетами проверки — 5 сек
+    int keepcnt   = 3;  // Закрыть сокет после 3 неудачных проверок (~30 сек)
+
+    setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+    setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
+    setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
+    setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
+
+    int nodelay = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+    // Ожидаем события от сервера бессрочно (пока жив keepalive)
+    struct timeval tv_inf = { .tv_sec = 0, .tv_usec = 0 };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv_inf, sizeof(tv_inf));
+
+    struct timeval tv_snd = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv_snd, sizeof(tv_snd));
+}
+
+std::string BrokerClient::normalizeSubTopic(const std::string& topic) {
+    std::string clean = topic;
+    while (!clean.empty() && (clean.front() == '/' || clean.front() == ' ')) {
+        clean.erase(clean.begin());
+    }
+    while (!clean.empty() && (clean.back() == '/' || clean.back() == ' ' || clean.back() == '\r' || clean.back() == '\n')) {
+        clean.pop_back();
+    }
+
+    if (clean.empty() || clean == "*" || clean == "*/*") {
+        return "sub";
+    }
+    if (clean == "sub" || clean.rfind("sub/", 0) == 0) {
+        return clean;
+    }
+    return "sub/" + clean;
+}
+
+bool BrokerClient::subscribe(const std::string& topic,
+                             UpdateCallback callback,
+                             uint32_t task_stack_size,
+                             UBaseType_t task_priority) {
+    std::string norm_topic = normalizeSubTopic(topic);
+
+    {
+        std::lock_guard<std::mutex> lock(sub_mutex_);
+        if (callback) {
+            sub_callback_ = std::move(callback);
+        }
+        if (std::find(sub_topics_.begin(), sub_topics_.end(), norm_topic) == sub_topics_.end()) {
+            sub_topics_.push_back(norm_topic);
+        }
+
+        // Если соединение уже активно, сразу досылаем новую подписку в открытый сокет
+        if (sub_sock_ >= 0) {
+            sendAll(sub_sock_, norm_topic + "\n");
+        }
+    }
+
+    if (sub_running_.load()) {
+        return true;
+    }
+
+    sub_running_ = true;
+    BaseType_t res = xTaskCreate(
+        &BrokerClient::subscribeTask,
+        "broker_sub",
+        task_stack_size,
+        this,
+        task_priority,
+        &sub_task_handle_);
+
+    if (res != pdPASS) {
+        sub_running_ = false;
+        sub_task_handle_ = nullptr;
+        ESP_LOGE(TAG, "[Sub] Failed to create subscribe task");
+        return false;
+    }
+
+    return true;
+}
+
+void BrokerClient::unsubscribe() {
+    sub_running_ = false;
+    sub_active_  = false;
+
+    // Закрываем сокет, чтобы немедленно разблокировать recv() в фоновой задаче
+    {
+        std::lock_guard<std::mutex> lock(sub_mutex_);
+        if (sub_sock_ >= 0) {
+            ::shutdown(sub_sock_, SHUT_RDWR);
+            ::close(sub_sock_);
+            sub_sock_ = -1;
+        }
+        sub_topics_.clear();
+    }
+
+    // Ждём штатного завершения задачи (до 1 сек)
+    for (int i = 0; i < 20 && sub_task_handle_ != nullptr; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+void BrokerClient::processSubLine(const std::string& line) {
+    if (line == "sub:ok") {
+        sub_active_ = true;
+        if (DEBUG_MODE) ESP_LOGI(TAG, "[Sub] Subscription confirmed");
+        return;
+    }
+
+    // Ожидаемый формат от сервера: upd/<device>/<sensor>/<value>
+    if (line.rfind("upd/", 0) == 0) {
+        size_t pos1 = line.find('/', 4);
+        if (pos1 == std::string::npos) return;
+
+        size_t pos2 = line.find('/', pos1 + 1);
+        if (pos2 == std::string::npos) return;
+
+        std::string device = line.substr(4, pos1 - 4);
+        std::string sensor = line.substr(pos1 + 1, pos2 - (pos1 + 1));
+        std::string value  = line.substr(pos2 + 1); // Значение может содержать '/', берём всё до конца
+
+        UpdateCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(sub_mutex_);
+            cb = sub_callback_;
+        }
+        if (cb) {
+            cb(device, sensor, value);
+        }
+    }
+}
+
+void BrokerClient::subscribeTask(void* arg) {
+    auto* self = static_cast<BrokerClient*>(arg);
+    std::string rx_accum;
+    char buf[256];
+
+    while (self->sub_running_.load()) {
+        if (!self->connect()) {
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+
+        int sock = self->getSocket();
+        if (sock < 0) {
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+
+        enableKeepalive(sock);
+
+        // Формируем пакет со всеми активными топиками подписки
+        std::string sub_payload;
+        {
+            std::lock_guard<std::mutex> lock(self->sub_mutex_);
+            self->sub_sock_ = sock;
+            for (const auto& t : self->sub_topics_) {
+                sub_payload += t + "\n";
+            }
+        }
+
+        if (!sub_payload.empty() && !sendAll(sock, sub_payload)) {
+            std::lock_guard<std::mutex> lock(self->sub_mutex_);
+            if (self->sub_sock_ == sock) {
+                ::close(sock);
+                self->sub_sock_ = -1;
+            }
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+
+        rx_accum.clear();
+
+        // Цикл чтения входящих строк до обрыва связи или вызова unsubscribe()
+        while (self->sub_running_.load()) {
+            ssize_t r = ::recv(sock, buf, sizeof(buf) - 1, 0);
+            if (r <= 0) {
+                if (self->sub_running_.load() && DEBUG_MODE) {
+                    ESP_LOGW(TAG, "[Sub] Connection lost (r=%d, errno=%d), reconnecting...",
+                             static_cast<int>(r), errno);
+                }
+                break;
+            }
+
+            rx_accum.append(buf, r);
+
+            size_t pos;
+            while ((pos = rx_accum.find('\n')) != std::string::npos) {
+                std::string line = rx_accum.substr(0, pos);
+                rx_accum.erase(0, pos + 1);
+
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+                    line.pop_back();
+                }
+                if (!line.empty()) {
+                    self->processSubLine(line);
+                }
+            }
+        }
+
+        self->sub_active_ = false;
+        {
+            std::lock_guard<std::mutex> lock(self->sub_mutex_);
+            if (self->sub_sock_ == sock) {
+                ::close(sock);
+                self->sub_sock_ = -1;
+            }
+        }
+
+        if (self->sub_running_.load()) {
+            vTaskDelay(pdMS_TO_TICKS(2000));
+        }
+    }
+
+    self->sub_task_handle_ = nullptr;
+    vTaskDelete(nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Маппинг reason-кодов в текст
+// ---------------------------------------------------------------------------
+const char* BrokerClient::statusToStr(uint8_t reason) {
+    switch (reason) {
+        case WIFI_REASON_AUTH_EXPIRE:       return "AUTH EXPIRE";
+        case WIFI_REASON_AUTH_FAIL:         return "WRONG PASSWORD / AUTH FAIL";
+        case WIFI_REASON_NO_AP_FOUND:       return "NETWORK NOT FOUND";
+        case WIFI_REASON_ASSOC_FAIL:        return "ASSOC FAIL";
+        case WIFI_REASON_HANDSHAKE_TIMEOUT: return "HANDSHAKE TIMEOUT";
+        case WIFI_REASON_BEACON_TIMEOUT:    return "WIFI BEACON TIMEOUT";
+        case WIFI_REASON_CONNECTION_FAIL:   return "CONNECT FAIL";
+        default:                             return "UNKNOWN";
+    }
+}
+
+SensorVal BrokerClient::getSensorValue(const char* json,
+                                       const char* sensor,
+                                       const char* category) {
+    SensorVal result;
+    if (!json || !sensor || sensor[0] == '\0') {
+        return result;
+    }
+
+    cJSON* root = cJSON_Parse(json);
+    if (!root) {
+        return result;
+    }
+
     const cJSON* target_obj = root;
     if (category && category[0] != '\0') {
         target_obj = cJSON_GetObjectItemCaseSensitive(root, category);

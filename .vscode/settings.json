@@ -34,5 +34,5 @@
     "--compile-commands-dir=e:\\Hobby\\esp32\\Projects_cpp\\Connect\\brocker_client\\build"
   ],
   "idf.flashType": "UART",
-  "idf.port": "COM36"
+  "idf.port": "COM35"
 }

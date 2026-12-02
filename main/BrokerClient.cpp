@@ -33,12 +33,13 @@ BrokerClient::~BrokerClient() {
 }
 
 // ---------------------------------------------------------------------------
-// Инициализация WiFi (аналог network.WLAN(STATION))
+// Wi-Fi station initialization (counterpart of network.WLAN(STATION))
 // ---------------------------------------------------------------------------
 bool BrokerClient::initWifi() {
     if (initialized_) return true;
 
-    // 1. NVS
+    // Step 1: NVS, required by the Wi-Fi driver for its calibration data.
+    // A full partition or a layout from another IDF version is erased and retried.
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         if (nvs_flash_erase() != ESP_OK) return false;
@@ -49,7 +50,8 @@ bool BrokerClient::initWifi() {
         return false;
     }
 
-    // 2. netif и системный event loop (безопасны при повторном вызове)
+    // Step 2: netif and the default event loop. Both tolerate being called again,
+    // ESP_ERR_INVALID_STATE simply means another component already set them up.
     ret = esp_netif_init();
     if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
         ESP_LOGE(TAG, "esp_netif_init failed: %s", esp_err_to_name(ret));
@@ -62,7 +64,7 @@ bool BrokerClient::initWifi() {
         return false;
     }
 
-    // 3. Создание STA netif (только если ещё не создан)
+    // Step 3: default STA netif, created only once per instance.
     if (!station_netif_) {
         station_netif_ = esp_netif_create_default_wifi_sta();
         if (!station_netif_) {
@@ -72,7 +74,8 @@ bool BrokerClient::initWifi() {
         }
     }
 
-    // 4. Инициализация драйвера Wi-Fi (только если ещё не инициализирован)
+    // Step 4: Wi-Fi driver. Guarded by a flag because esp_wifi_init() cannot be
+    // called twice without an intervening deinit.
     if (!wifi_driver_inited_) {
         wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
         ret = esp_wifi_init(&cfg);
@@ -84,7 +87,7 @@ bool BrokerClient::initWifi() {
         wifi_driver_inited_ = true;
     }
 
-    // 5. Группа событий FreeRTOS
+    // Step 5: event group used to hand the connect() result back to the caller.
     if (!wifi_event_group_) {
         wifi_event_group_ = xEventGroupCreate();
         if (!wifi_event_group_) {
@@ -94,7 +97,7 @@ bool BrokerClient::initWifi() {
         }
     }
 
-    // 6. Регистрация обработчиков событий (без дублирования при ретраях)
+    // Step 6: event handlers, registered once so retries do not stack duplicates.
     if (!wifi_any_id_inst_) {
         ret = esp_event_handler_instance_register(
             WIFI_EVENT, ESP_EVENT_ANY_ID,
@@ -115,7 +118,8 @@ bool BrokerClient::initWifi() {
         }
     }
 
-    // 7. Конфигурация и запуск Wi-Fi
+    // Step 7: station configuration and driver start. Power save is disabled to
+    // keep latency low for the broker request/response exchange.
     wifi_config_t wifi_config = {};
     std::strncpy(reinterpret_cast<char*>(wifi_config.sta.ssid),
                  AP_SSID, sizeof(wifi_config.sta.ssid) - 1);
@@ -136,6 +140,7 @@ bool BrokerClient::initWifi() {
     return true;
 }
 
+// Tear down in reverse order of acquisition; safe to call on a partial init.
 void BrokerClient::cleanupWifi() {
     if (wifi_any_id_inst_) {
         esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_any_id_inst_);
@@ -162,7 +167,7 @@ void BrokerClient::cleanupWifi() {
 }
 
 // ---------------------------------------------------------------------------
-// Обработчик событий WiFi/IP
+// Wi-Fi / IP event handler
 // ---------------------------------------------------------------------------
 void BrokerClient::wifiEventHandler(void* arg,
                                     esp_event_base_t base,
@@ -188,7 +193,7 @@ void BrokerClient::wifiEventHandler(void* arg,
 }
 
 // ---------------------------------------------------------------------------
-// Обновление сохранённых IP (currentIP / serverIP)
+// Refresh the cached addresses (currentIP / serverIP)
 // ---------------------------------------------------------------------------
 void BrokerClient::updateIpInfo() {
     esp_netif_ip_info_t ip_info;
@@ -199,8 +204,8 @@ void BrokerClient::updateIpInfo() {
     ip4addr_ntoa_r(reinterpret_cast<ip4_addr_t*>(&ip_info.ip), buf, sizeof(buf));
     current_ip_ = buf;
 
-    // В MicroPython: serverIP = ifconfig()[2] (шлюз).
-    // Устанавливаем один раз, как в оригинале: if not self.serverIP.
+    // The MicroPython original used ifconfig()[2], i.e. the gateway, as the
+    // broker address. Keep that convention and latch it once: if not self.serverIP.
     if (server_ip_.empty()) {
         ip4addr_ntoa_r(reinterpret_cast<ip4_addr_t*>(&ip_info.gw), buf, sizeof(buf));
         server_ip_ = buf;
@@ -208,12 +213,12 @@ void BrokerClient::updateIpInfo() {
 }
 
 // ---------------------------------------------------------------------------
-// Подключение к AP
+// Associate with the access point
 // ---------------------------------------------------------------------------
 bool BrokerClient::connect(uint32_t timeout_ms) {
     if (!initWifi()) return false;
 
-    // Уже подключены и есть IP?
+    // Reuse a live association: an assigned IP means there is nothing to wait for.
     esp_netif_ip_info_t ip_info;
     if (esp_netif_get_ip_info(station_netif_, &ip_info) == ESP_OK &&
         ip_info.ip.addr != 0) {
@@ -223,16 +228,18 @@ bool BrokerClient::connect(uint32_t timeout_ms) {
         return true;
     }
 
+    // Drop results of any previous attempt, then start association.
     xEventGroupClearBits(wifi_event_group_, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
 
     if (DEBUG_MODE) ESP_LOGI(TAG, "[WiFi] Connecting to network...");
 
     esp_err_t err = esp_wifi_connect();
     if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) {
-        // ESP_ERR_WIFI_CONN означает, что уже идёт подключение — это нормально.
+        // ESP_ERR_WIFI_CONN means an association is already in progress, which is fine.
         if (DEBUG_MODE) ESP_LOGW(TAG, "esp_wifi_connect: %s", esp_err_to_name(err));
     }
 
+    // Block until either event fires; the bits are left set for the next reader.
     EventBits_t bits = xEventGroupWaitBits(
         wifi_event_group_,
         WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
@@ -250,7 +257,7 @@ bool BrokerClient::connect(uint32_t timeout_ms) {
 }
 
 // ---------------------------------------------------------------------------
-// Отключение
+// Disassociation
 // ---------------------------------------------------------------------------
 void BrokerClient::disconnect() {
     if (initialized_) {
@@ -260,7 +267,7 @@ void BrokerClient::disconnect() {
 }
 
 // ---------------------------------------------------------------------------
-// Открытие TCP-сокета к серверу
+// Open a TCP socket to the broker
 // ---------------------------------------------------------------------------
 int BrokerClient::getSocket() {
     if (server_ip_.empty()) {
@@ -289,9 +296,10 @@ int BrokerClient::getSocket() {
 }
 
 // ---------------------------------------------------------------------------
-// Отправка сообщения с ретраями (аналог sendMsg)
+// One-shot request with retries (counterpart of sendMsg)
 // ---------------------------------------------------------------------------
-// Исправленный sendMsg с гарантированной отправкой и чтением всех TCP-пакетов до закрытия сокета сервером:
+// Writes the complete request and reads every TCP segment until the server
+// closes the socket, so a reply split across packets is never truncated.
 int BrokerClient::sendMsg(const std::string& msg,
                           char* out_buf,
                           size_t out_buf_size,
@@ -299,6 +307,8 @@ int BrokerClient::sendMsg(const std::string& msg,
     if (!out_buf || out_buf_size == 0) return -1;
     out_buf[0] = '\0';
 
+    // Retry loop: each attempt needs both an association and a fresh socket,
+    // since the broker handles exactly one request per connection.
     int attempts = 0;
     while (attempts < max_retries) {
         attempts++;
@@ -316,11 +326,12 @@ int BrokerClient::sendMsg(const std::string& msg,
             continue;
         }
 
+        // Bounded waits: a silent broker must not stall the caller forever.
         struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-        // 1. Отправка всего запроса
+        // 1. Write the whole request, looping over partial sends.
         size_t total_sent = 0;
         bool send_ok = true;
         while (total_sent < msg.size()) {
@@ -332,7 +343,8 @@ int BrokerClient::sendMsg(const std::string& msg,
             total_sent += sent;
         }
 
-        // 2. Чтение всего ответа до EOF (recvd == 0), так как сервер закрывает сокет после ответа
+        // 2. Read the reply until EOF (recvd == 0): the server closes the socket
+        // right after answering, which is the only reliable end-of-message marker.
         int result = -1;
         if (send_ok) {
             size_t total_recvd = 0;
@@ -344,23 +356,24 @@ int BrokerClient::sendMsg(const std::string& msg,
                 if (recvd > 0) {
                     total_recvd += recvd;
                 } else if (recvd == 0) {
-                    // Сервер штатно закрыл соединение — ответ получен полностью
+                    // Clean shutdown by the server: the reply is complete.
                     out_buf[total_recvd] = '\0';
                     result = static_cast<int>(total_recvd);
                     break;
                 } else {
-                    // Таймаут или ошибка сокета
+                    // Receive timeout or socket error.
                     result = -1;
                     break;
                 }
             }
-            // Если буфер заполнился целиком, завершаем строку нулём
+            // Buffer filled to capacity: terminate the string anyway.
             if (total_recvd == out_buf_size - 1) {
                 out_buf[total_recvd] = '\0';
                 result = static_cast<int>(total_recvd);
             }
         }
 
+        // Only a complete read counts as success; anything else is retried.
         ::close(sock);
         if (result >= 0) return result;
     }
@@ -369,8 +382,10 @@ int BrokerClient::sendMsg(const std::string& msg,
 
 
 // ---------------------------------------------------------------------------
-// Подписка на обновления сервера (постоянное TCP-соединение)
+// Subscription to server updates (persistent TCP connection)
 // ---------------------------------------------------------------------------
+
+// Write the entire buffer, retrying partial sends; false on any socket error.
 bool BrokerClient::sendAll(int sock, const std::string& data) {
     size_t total_sent = 0;
     while (total_sent < data.size()) {
@@ -381,11 +396,13 @@ bool BrokerClient::sendAll(int sock, const std::string& data) {
     return true;
 }
 
+// Socket options for a long-lived connection: keepalive detects a dead peer,
+// NODELAY keeps small update lines from being batched.
 void BrokerClient::enableKeepalive(int sock) {
     int keepalive = 1;
-    int keepidle  = 15; // Начать проверку через 15 сек тишины
-    int keepintvl = 5;  // Интервал между пакетами проверки — 5 сек
-    int keepcnt   = 3;  // Закрыть сокет после 3 неудачных проверок (~30 сек)
+    int keepidle  = 15; // Start probing after 15 s of silence
+    int keepintvl = 5;  // 5 s between probes
+    int keepcnt   = 3;  // Drop the socket after 3 failed probes (~30 s)
 
     setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
     setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
@@ -395,7 +412,7 @@ void BrokerClient::enableKeepalive(int sock) {
     int nodelay = 1;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
-    // Ожидаем события от сервера бессрочно (пока жив keepalive)
+    // Wait for server events indefinitely; keepalive is the liveness check.
     struct timeval tv_inf = { .tv_sec = 0, .tv_usec = 0 };
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv_inf, sizeof(tv_inf));
 
@@ -403,6 +420,8 @@ void BrokerClient::enableKeepalive(int sock) {
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv_snd, sizeof(tv_snd));
 }
 
+// Trim separators and force the broker topic prefix: "meteo/temp" -> "sub/meteo/temp".
+// Wildcards and empty topics collapse to "sub" (everything).
 std::string BrokerClient::normalizeSubTopic(const std::string& topic) {
     std::string clean = topic;
     while (!clean.empty() && (clean.front() == '/' || clean.front() == ' ')) {
@@ -421,12 +440,15 @@ std::string BrokerClient::normalizeSubTopic(const std::string& topic) {
     return "sub/" + clean;
 }
 
+// Register a topic (and optionally a new callback) and make sure the background
+// task is running. Adding a topic to a live connection sends it immediately.
 bool BrokerClient::subscribe(const std::string& topic,
                              UpdateCallback callback,
                              uint32_t task_stack_size,
                              UBaseType_t task_priority) {
     std::string norm_topic = normalizeSubTopic(topic);
 
+    // Shared state: the subscription task may be reading it right now.
     {
         std::lock_guard<std::mutex> lock(sub_mutex_);
         if (callback) {
@@ -436,12 +458,13 @@ bool BrokerClient::subscribe(const std::string& topic,
             sub_topics_.push_back(norm_topic);
         }
 
-        // Если соединение уже активно, сразу досылаем новую подписку в открытый сокет
+        // Connection already up: push the new topic into the open socket.
         if (sub_sock_ >= 0) {
             sendAll(sub_sock_, norm_topic + "\n");
         }
     }
 
+    // One task serves all topics, so an already running one is reused.
     if (sub_running_.load()) {
         return true;
     }
@@ -465,11 +488,13 @@ bool BrokerClient::subscribe(const std::string& topic,
     return true;
 }
 
+// Stop the task and release the socket. Closing it here is what unblocks the
+// recv() the task is parked in, so shutdown does not have to wait for keepalive.
 void BrokerClient::unsubscribe() {
     sub_running_ = false;
     sub_active_  = false;
 
-    // Закрываем сокет, чтобы немедленно разблокировать recv() в фоновой задаче
+    // Close the socket to immediately unblock recv() in the background task.
     {
         std::lock_guard<std::mutex> lock(sub_mutex_);
         if (sub_sock_ >= 0) {
@@ -480,12 +505,14 @@ void BrokerClient::unsubscribe() {
         sub_topics_.clear();
     }
 
-    // Ждём штатного завершения задачи (до 1 сек)
+    // Wait for the task to exit on its own (up to 1 s).
     for (int i = 0; i < 20 && sub_task_handle_ != nullptr; ++i) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
 
+// Parse one received line: either the subscription acknowledgement or an update
+// notification, which is forwarded to the user callback.
 void BrokerClient::processSubLine(const std::string& line) {
     if (line == "sub:ok") {
         sub_active_ = true;
@@ -493,7 +520,7 @@ void BrokerClient::processSubLine(const std::string& line) {
         return;
     }
 
-    // Ожидаемый формат от сервера: upd/<device>/<sensor>/<value>
+    // Expected server format: upd/<device>/<sensor>/<value>
     if (line.rfind("upd/", 0) == 0) {
         size_t pos1 = line.find('/', 4);
         if (pos1 == std::string::npos) return;
@@ -503,8 +530,10 @@ void BrokerClient::processSubLine(const std::string& line) {
 
         std::string device = line.substr(4, pos1 - 4);
         std::string sensor = line.substr(pos1 + 1, pos2 - (pos1 + 1));
-        std::string value  = line.substr(pos2 + 1); // Значение может содержать '/', берём всё до конца
+        std::string value  = line.substr(pos2 + 1); // The value may contain '/', take the rest of the line
 
+        // Copy the callback under the lock, then invoke it outside: user code
+        // may call subscribe() again and must not deadlock on sub_mutex_.
         UpdateCallback cb;
         {
             std::lock_guard<std::mutex> lock(sub_mutex_);
@@ -516,11 +545,14 @@ void BrokerClient::processSubLine(const std::string& line) {
     }
 }
 
+// Background task body: maintain one persistent connection, replay all topics
+// after every reconnect and dispatch incoming lines until unsubscribe().
 void BrokerClient::subscribeTask(void* arg) {
     auto* self = static_cast<BrokerClient*>(arg);
     std::string rx_accum;
     char buf[256];
 
+    // Outer loop: one iteration per connection attempt.
     while (self->sub_running_.load()) {
         if (!self->connect()) {
             vTaskDelay(pdMS_TO_TICKS(2000));
@@ -535,7 +567,8 @@ void BrokerClient::subscribeTask(void* arg) {
 
         enableKeepalive(sock);
 
-        // Формируем пакет со всеми активными топиками подписки
+        // Build the subscription packet from all active topics and publish the
+        // socket handle so subscribe() can add topics to this connection.
         std::string sub_payload;
         {
             std::lock_guard<std::mutex> lock(self->sub_mutex_);
@@ -557,7 +590,9 @@ void BrokerClient::subscribeTask(void* arg) {
 
         rx_accum.clear();
 
-        // Цикл чтения входящих строк до обрыва связи или вызова unsubscribe()
+        // Inner loop: read incoming lines until the link drops or unsubscribe()
+        // is called. TCP gives no message boundaries, so bytes are accumulated
+        // and split on '\n'; a partial line stays in rx_accum for the next recv().
         while (self->sub_running_.load()) {
             ssize_t r = ::recv(sock, buf, sizeof(buf) - 1, 0);
             if (r <= 0) {
@@ -584,6 +619,8 @@ void BrokerClient::subscribeTask(void* arg) {
             }
         }
 
+        // Connection teardown: clear the confirmed flag and release the socket
+        // only if it is still the one this iteration opened.
         self->sub_active_ = false;
         {
             std::lock_guard<std::mutex> lock(self->sub_mutex_);
@@ -598,12 +635,13 @@ void BrokerClient::subscribeTask(void* arg) {
         }
     }
 
+    // Clear the handle before self-deleting so unsubscribe() stops waiting.
     self->sub_task_handle_ = nullptr;
     vTaskDelete(nullptr);
 }
 
 // ---------------------------------------------------------------------------
-// Маппинг reason-кодов в текст (аналог _status_to_str)
+// Disconnect reason codes to text (counterpart of _status_to_str)
 // ---------------------------------------------------------------------------
 const char* BrokerClient::statusToStr(uint8_t reason) {
     switch (reason) {
@@ -618,6 +656,9 @@ const char* BrokerClient::statusToStr(uint8_t reason) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// JSON helper: pull one [value, timestamp] pair out of a broker reply
+// ---------------------------------------------------------------------------
 SensorVal BrokerClient::getSensorValue(const char* json,
                                        const char* sensor,
                                        const char* category) {
@@ -631,12 +672,14 @@ SensorVal BrokerClient::getSensorValue(const char* json,
         return result;
     }
 
-    // Если категория передана и не пустая — ищем вложенный объект, иначе берём корень
+    // A non-empty category selects a nested object, otherwise the root is used.
     const cJSON* target_obj = root;
     if (category && category[0] != '\0') {
         target_obj = cJSON_GetObjectItemCaseSensitive(root, category);
     }
 
+    // The broker encodes each sensor as a two-element array: [value, timestamp].
+    // Both element types are checked so a malformed reply yields success = false.
     if (cJSON_IsObject(target_obj)) {
         const cJSON* arr = cJSON_GetObjectItemCaseSensitive(target_obj, sensor);
         if (cJSON_IsArray(arr) && cJSON_GetArraySize(arr) >= 2) {

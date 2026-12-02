@@ -40,7 +40,6 @@ void sub_test(BrokerClient& client){
     if (client.connect()) {
         ESP_LOGI("APP", "WiFi OK, server IP=%s", client.serverIP().c_str());
 
-        // Подписываемся на все датчики устройства "meteo" (или "sub" для вообще всех событий)
         client.subscribe("sub/meteo", [](const std::string& device,
                                          const std::string& sensor,
                                          const std::string& value) {
@@ -50,7 +49,6 @@ void sub_test(BrokerClient& client){
     }
 
     while (true) {
-        // Основной цикл свободен (например, для обновления дисплея)
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }

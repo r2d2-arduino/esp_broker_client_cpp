@@ -1,8 +1,7 @@
 # Broker Client (ESP32)
 
-A C++ ESP-IDF client for a local sensor broker over Wi-Fi and plain TCP.
-It is a port of the original MicroPython client and provides two ways to talk to
-the broker:
+A C++ ESP-IDF client for a local sensor [broker-server](https://github.com/r2d2-arduino/esp_broker_server_cpp) over Wi-Fi and plain TCP.
+This client provides two ways to talk to the broker:
 
 * **one-shot request / response** — send a command, read the reply, close the socket;
 * **push subscription** — keep a persistent connection open and receive sensor
